@@ -1,4 +1,3 @@
-
 #ساخت.شده.توسط.اهورا
 #کمپانی.زرتآل
 #𝒁𝒆𝒓𝑻𝒂𝒍
@@ -6,8 +5,11 @@
 import asyncio
 import json
 import os
+import random
+import re
 import time
 import textwrap
+import unicodedata
 
 from pathlib import Path
 from rich.console import Console
@@ -22,7 +24,33 @@ console = Console()
 
 SESSION_NAME = "ahura_listener"
 PROFILE_FILE = Path("profile.json")
-AUTO_VOTE_INDEX = 0
+
+# اگر یکی از این واژه‌ها در متن یک گزینه باشد، آن گزینه ترجیح داده می‌شود.
+# مقایسه پس از یکسان‌سازی حروف فارسی/عربی، فاصله‌ها و نیم‌فاصله انجام می‌شود.
+ATTENDANCE_KEYWORDS = (
+    "حاضر",
+    "حاضرم",
+    "حاضرین",
+    "حاضری",
+    "حاضر هستم",
+    "من حاضر",
+    "حاصر",
+    "حاصرم",
+    "حضور",
+)
+
+# از انتخاب گزینه‌هایی که صریحاً عدم حضور را می‌رسانند جلوگیری می‌کند.
+NEGATIVE_ATTENDANCE_PHRASES = (
+    "غایب",
+    "غايب",
+    "غیرحاضر",
+    "غيرحاضر",
+    "عدم حضور",
+    "حاضر نیست",
+    "حاضر نيست",
+    "نیستم",
+    "نيستم",
+)
 
 AUTO_REPLIES = {
     "حاضر": {
@@ -99,6 +127,106 @@ FONT = {
         "████ ",
     ],
 }
+
+
+def normalize_fa(value):
+    """یکسان‌سازی متن فارسی برای مقایسه‌ی کلمات کلیدی."""
+    if value is None:
+        return ""
+
+    value = str(value)
+    value = value.replace("ي", "ی").replace("ك", "ک")
+    value = value.replace("\u0640", "")  # کشیده
+    value = value.replace("\u200c", "")  # نیم‌فاصله
+    value = value.replace("\u200f", "").replace("\u200e", "")
+
+    normalized = []
+    for char in value:
+        if unicodedata.category(char) in ("Mn", "Cf"):
+            continue
+        if char.isspace() or unicodedata.category(char).startswith("P"):
+            continue
+        normalized.append(char)
+
+    return "".join(normalized).strip().lower()
+
+
+NORMALIZED_ATTENDANCE_KEYWORDS = tuple(
+    normalize_fa(word) for word in ATTENDANCE_KEYWORDS
+)
+NORMALIZED_NEGATIVE_PHRASES = tuple(
+    normalize_fa(phrase) for phrase in NEGATIVE_ATTENDANCE_PHRASES
+)
+
+
+def get_option_text(option):
+    """متن گزینه را از قالب‌های رایج خروجی API استخراج می‌کند."""
+    if isinstance(option, str):
+        return option
+
+    if isinstance(option, dict):
+        for key in (
+            "text",
+            "title",
+            "name",
+            "option_text",
+            "value",
+            "label",
+        ):
+            value = option.get(key)
+            if isinstance(value, str):
+                return value
+
+        return ""
+
+    for key in (
+        "text",
+        "title",
+        "name",
+        "option_text",
+        "value",
+        "label",
+    ):
+        value = getattr(option, key, None)
+        if isinstance(value, str):
+            return value
+
+    return ""
+
+
+def is_attendance_option(option_text):
+    """تشخیص گزینه‌ی حضور، با جلوگیری از تطبیق عبارت‌های منفی."""
+    normalized = normalize_fa(option_text)
+    if not normalized:
+        return False
+
+    if any(
+        negative in normalized
+        for negative in NORMALIZED_NEGATIVE_PHRASES
+    ):
+        return False
+
+    return any(
+        keyword and keyword in normalized
+        for keyword in NORMALIZED_ATTENDANCE_KEYWORDS
+    )
+
+
+def choose_poll_option(options):
+    """
+    ابتدا اولین گزینه‌ی حاوی عبارت حضور را انتخاب می‌کند.
+    اگر هیچ گزینه‌ای قابل تشخیص نبود، یک گزینه را تصادفی برمی‌گزیند.
+    خروجی: (index, reason)
+    """
+    if not isinstance(options, (list, tuple)) or not options:
+        return None, "no_options"
+
+    for index, option in enumerate(options):
+        option_text = get_option_text(option)
+        if is_attendance_option(option_text):
+            return index, "attendance_match"
+
+    return random.randrange(len(options)), "random_fallback"
 
 
 def show_logo():
@@ -269,7 +397,8 @@ def loading_screen():
 def to_dict(value):
 
     if hasattr(value, "to_dict"):
-        return value.to_dict()
+        result = value.to_dict()
+        return result if isinstance(result, dict) else {}
 
     if isinstance(value, dict):
         return value
@@ -361,12 +490,14 @@ async def main():
         if not isinstance(raw, dict):
             return
 
+        # فقط رویداد پیام جدید؛ تاریخچه‌ی چت‌ها واکشی نمی‌شود.
         if raw.get("action") != "New":
             return
 
         chat_guid = raw.get("object_guid", "")
 
-        if not chat_guid.startswith("g0"):
+        # مانند نسخه‌ی اصلی، فقط گروه‌های شاد پردازش می‌شوند.
+        if not isinstance(chat_guid, str) or not chat_guid.startswith("g0"):
             return
 
         message = raw.get("message", {})
@@ -391,7 +522,7 @@ async def main():
 
             poll_id = poll.get("poll_id")
 
-            if not poll_id:
+            if poll_id is None:
                 return
 
             printable = dict(raw)
@@ -406,8 +537,15 @@ async def main():
             async with event_lock:
 
                 if poll_id in processed_polls:
+                    print(
+                        YELLOW
+                        + "[SKIP] Poll event was already processed."
+                        + RESET
+                    )
                     return
 
+                # علامت‌گذاری قبل از درخواست شبکه، برای جلوگیری از رأی تکراری
+                # در صورت دریافت هم‌زمان رویداد تکراری.
                 processed_polls.add(poll_id)
 
                 try:
@@ -417,11 +555,10 @@ async def main():
                     )
 
                     status_data = to_dict(status_result)
+                    poll_status = status_data.get("poll_status", {})
 
-                    poll_status = status_data.get(
-                        "poll_status",
-                        {}
-                    )
+                    if not isinstance(poll_status, dict):
+                        poll_status = to_dict(poll_status)
 
                     selection_index = poll_status.get(
                         "selection_index"
@@ -431,7 +568,7 @@ async def main():
 
                         print(
                             YELLOW
-                            + "[SKIP] Account has already voted."
+                            + "[SKIP] Account has already voted (or status is unknown)."
                             + RESET
                         )
 
@@ -439,32 +576,51 @@ async def main():
 
                     options = poll.get("options", [])
 
-                    if (
-                        not options
-                        or len(options) <= AUTO_VOTE_INDEX
-                    ):
-
+                    if not isinstance(options, (list, tuple)) or not options:
                         print(
                             RED
-                            + "[ERROR] First option not found."
+                            + "[ERROR] Poll has no readable options."
+                            + RESET
+                        )
+                        return
+
+                    selected_index, reason = choose_poll_option(options)
+
+                    if selected_index is None:
+                        print(
+                            RED
+                            + "[ERROR] Could not determine a valid option."
+                            + RESET
+                        )
+                        return
+
+                    selected_text = get_option_text(options[selected_index])
+
+                    if reason == "attendance_match":
+                        print(
+                            GREEN
+                            + f"[AUTO VOTE] Attendance option found: {selected_text}"
+                            + RESET
+                        )
+                    else:
+                        print(
+                            YELLOW
+                            + "[AUTO VOTE] No attendance option recognized; choosing a random option."
+                            + RESET
+                        )
+                        print(
+                            YELLOW
+                            + f"[RANDOM OPTION] Index: {selected_index} | Text: {selected_text or '[unreadable]'}"
                             + RESET
                         )
 
-                        return
-
-                    print(
-                        GREEN
-                        + "[AUTO VOTE] Voting for the first option..."
-                        + RESET
-                    )
-
                     vote_result = await bot.vote_poll(
                         poll_id=poll_id,
-                        selection_index=AUTO_VOTE_INDEX
+                        selection_index=selected_index
                     )
 
                     display_box(
-                        "AUTO VOTE SUCCESS",
+                        "AUTO VOTE RESULT",
                         to_dict(vote_result),
                         GREEN
                     )
@@ -528,7 +684,7 @@ async def main():
 
                     reply = config["response"].replace(
                         "[ F ]",
-                        profile_name
+                        profile_name or ""
                     )
 
                     printable = dict(raw)
@@ -598,7 +754,6 @@ async def main():
         )
 
         chats_data = to_dict(chats_result)
-
         chats = chats_data.get("chats", [])
 
         group_count = 0
@@ -614,19 +769,18 @@ async def main():
                 group_count += 1
 
         console.print()
-
         console.print(
             "[bold green][+][/bold green] SELF SHAD activated successfully."
         )
-
         console.print(
             f"[bold green][+][/bold green] Detected groups: [bold white]{group_count}[/bold white]"
         )
-
+        console.print(
+            "[bold cyan][i][/bold cyan] New group polls received after listener startup will be processed."
+        )
         console.print(
             "[bold yellow][-][/bold yellow] Stop command: [bold white]CTRL + C[/bold white]"
         )
-
         console.print()
 
         await bot.run()
